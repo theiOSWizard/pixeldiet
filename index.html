@@ -129,7 +129,35 @@ input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.2);}
   background:transparent;color:var(--muted);cursor:pointer;transition:all .15s;
 }
 .reset-btn:hover{border-color:var(--text);color:var(--text);}
+.crop-btn{
+  font-family:var(--font);font-size:12px;font-weight:700;
+  padding:8px 16px;border-radius:8px;border:1px solid var(--border2);
+  background:transparent;color:var(--text);cursor:pointer;transition:all .15s;
+}
+.crop-btn:hover,.crop-btn.active{border-color:var(--accent);background:rgba(200,241,53,0.08);color:var(--accent);}
 .quality-note{font-family:var(--mono);font-size:11px;color:var(--muted);}
+
+.crop-panel{
+  display:none;
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--r);padding:1rem 1rem 1.1rem;margin-bottom:1.25rem;
+}
+.crop-panel.open{display:block;}
+.crop-top{
+  display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;
+  margin-bottom:.85rem;flex-wrap:wrap;
+}
+.crop-copy{font-family:var(--mono);font-size:11px;color:var(--muted);line-height:1.7;max-width:560px;}
+.crop-actions{display:flex;gap:.65rem;flex-wrap:wrap;}
+.crop-canvas-wrap{
+  position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--border);
+  background:#0c0c0b;
+}
+#cropCanvas{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair;}
+.crop-readout{
+  display:flex;justify-content:space-between;gap:.75rem;flex-wrap:wrap;
+  margin-top:.8rem;font-family:var(--mono);font-size:11px;color:var(--muted);
+}
 
 /* COMPARE — key fix: both canvases rendered at natural size, overlay clips the right half */
 .compare-wrap{
@@ -278,7 +306,29 @@ footer{
         <button class="fmt-btn" type="button" data-fmt="image/png">PNG</button>
       </div>
     </div>
+    <button class="crop-btn" type="button" id="cropBtn">Crop image</button>
     <button class="reset-btn" type="button" id="resetBtn">&#8592; New image</button>
+  </div>
+
+  <div class="crop-panel" id="cropPanel">
+    <div class="crop-top">
+      <div class="crop-copy">
+        Drag inside the box to move it. Drag the corners to resize it.
+        The selected area becomes the new preview and download.
+      </div>
+      <div class="crop-actions">
+        <button class="fmt-btn" type="button" id="applyCropBtn">Apply crop</button>
+        <button class="reset-btn" type="button" id="cancelCropBtn">Cancel</button>
+        <button class="reset-btn" type="button" id="resetCropBtn">Full image</button>
+      </div>
+    </div>
+    <div class="crop-canvas-wrap">
+      <canvas id="cropCanvas"></canvas>
+    </div>
+    <div class="crop-readout">
+      <div id="cropReadout">Crop: full image</div>
+      <div id="cropHint">Freeform crop</div>
+    </div>
   </div>
 
   <div class="compare-wrap" id="compareWrap">
@@ -340,9 +390,13 @@ let pct        = 50;
 let dragging   = false;
 let sourceName = 'image';
 let renderToken = 0;
+let cropRect = null;
+let draftCropRect = null;
+let cropSession = null;
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_IMAGE_PIXELS = 40_000_000;
+const MIN_CROP_SIZE = 24;
 
 const uploadZone = document.getElementById('uploadZone');
 const fileInput  = document.getElementById('fileInput');
@@ -359,7 +413,14 @@ const qualitySlider = document.getElementById('qualitySlider');
 const qualityNote = document.getElementById('qualityNote');
 const downloadBtn = document.getElementById('downloadBtn');
 const resetBtn = document.getElementById('resetBtn');
-const fmtButtons = Array.from(document.querySelectorAll('.fmt-btn'));
+const cropBtn = document.getElementById('cropBtn');
+const cropPanel = document.getElementById('cropPanel');
+const cropCanvas = document.getElementById('cropCanvas');
+const applyCropBtn = document.getElementById('applyCropBtn');
+const cancelCropBtn = document.getElementById('cancelCropBtn');
+const resetCropBtn = document.getElementById('resetCropBtn');
+const cropReadout = document.getElementById('cropReadout');
+const fmtButtons = Array.from(document.querySelectorAll('.fmt-btn[data-fmt]'));
 
 function fmtBytes(b){
   if(b<1024)return b+' B';
@@ -414,6 +475,10 @@ qualitySlider.addEventListener('input', onQuality);
 resetBtn.addEventListener('click', resetTool);
 downloadBtn.addEventListener('click', download);
 fmtButtons.forEach(btn => btn.addEventListener('click', () => setFmt(btn)));
+cropBtn.addEventListener('click', toggleCropPanel);
+applyCropBtn.addEventListener('click', applyCrop);
+cancelCropBtn.addEventListener('click', closeCropPanel);
+resetCropBtn.addEventListener('click', resetCropSelection);
 
 async function loadFile(file) {
   if(!file.type.startsWith('image/')) {
@@ -441,6 +506,8 @@ async function loadFile(file) {
       }
 
       origImg = img;
+      cropRect = null;
+      draftCropRect = null;
       uploadZone.style.display = 'none';
       tool.style.display = 'block';
       await renderAll();
@@ -472,16 +539,26 @@ function canvasToBlob(canvas, type, quality) {
 async function renderAll() {
   if(!origImg) return;
   const currentToken = ++renderToken;
-  const W = origImg.naturalWidth, H = origImg.naturalHeight;
+  const activeCrop = getActiveCropRect();
+  const W = activeCrop.width;
+  const H = activeCrop.height;
 
   // ── BEFORE ──
   cB.width = W; cB.height = H;
-  cB.getContext('2d').drawImage(origImg, 0, 0);
+  cB.getContext('2d').drawImage(
+    origImg,
+    activeCrop.x, activeCrop.y, activeCrop.width, activeCrop.height,
+    0, 0, W, H
+  );
 
   // ── COMPRESS → encode → decode → paint AFTER ──
   const tmp = document.createElement('canvas');
   tmp.width = W; tmp.height = H;
-  tmp.getContext('2d').drawImage(origImg, 0, 0);
+  tmp.getContext('2d').drawImage(
+    origImg,
+    activeCrop.x, activeCrop.y, activeCrop.width, activeCrop.height,
+    0, 0, W, H
+  );
 
   const q = parseInt(qualitySlider.value, 10) / 100;
   setDownloadState(false);
@@ -550,6 +627,252 @@ function setFmt(btn) {
   renderAll();
 }
 
+function getFullRect() {
+  return { x: 0, y: 0, width: origImg.naturalWidth, height: origImg.naturalHeight };
+}
+
+function getActiveCropRect() {
+  return cropRect || getFullRect();
+}
+
+function normalizeCropRect(rect) {
+  const full = getFullRect();
+  const x1 = Math.max(0, Math.min(full.width, rect.x));
+  const y1 = Math.max(0, Math.min(full.height, rect.y));
+  const x2 = Math.max(x1 + MIN_CROP_SIZE, Math.min(full.width, rect.x + rect.width));
+  const y2 = Math.max(y1 + MIN_CROP_SIZE, Math.min(full.height, rect.y + rect.height));
+  return {
+    x: Math.round(x1),
+    y: Math.round(y1),
+    width: Math.round(Math.min(full.width - x1, x2 - x1)),
+    height: Math.round(Math.min(full.height - y1, y2 - y1))
+  };
+}
+
+function toggleCropPanel() {
+  if (!origImg) return;
+  if (cropPanel.classList.contains('open')) {
+    closeCropPanel();
+    return;
+  }
+  openCropPanel();
+}
+
+function openCropPanel() {
+  if (!origImg) return;
+  cropPanel.classList.add('open');
+  cropBtn.classList.add('active');
+  draftCropRect = { ...getActiveCropRect() };
+  attachCropEditor();
+  drawCropEditor();
+  setStatus('Adjust the crop area, then apply it to preview and download.', 'neutral');
+}
+
+function closeCropPanel() {
+  cropPanel.classList.remove('open');
+  cropBtn.classList.remove('active');
+  detachCropEditor();
+  draftCropRect = null;
+}
+
+function resetCropSelection() {
+  if (!origImg) return;
+  draftCropRect = { ...getFullRect() };
+  drawCropEditor();
+}
+
+function applyCrop() {
+  if (!origImg || !draftCropRect) return;
+  const full = getFullRect();
+  const normalized = normalizeCropRect(draftCropRect);
+  const fullImageSelected =
+    normalized.x === full.x &&
+    normalized.y === full.y &&
+    normalized.width === full.width &&
+    normalized.height === full.height;
+  cropRect = fullImageSelected ? null : normalized;
+  closeCropPanel();
+  renderAll();
+}
+
+function attachCropEditor() {
+  const down = event => {
+    event.preventDefault();
+    const point = getCropPoint(event);
+    const handle = hitCropHandle(point.x, point.y);
+    if (!handle) return;
+    cropSession = {
+      mode: handle,
+      startPoint: point,
+      startRect: { ...draftCropRect }
+    };
+  };
+  const move = event => {
+    if (!cropSession) return;
+    event.preventDefault();
+    const point = getCropPoint(event);
+    updateDraftCrop(point);
+    drawCropEditor();
+  };
+  const up = () => { cropSession = null; };
+  cropCanvas.addEventListener('pointerdown', down);
+  cropCanvas.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+  cropCanvas._cropHandlers = { down, move, up };
+}
+
+function detachCropEditor() {
+  if (!cropCanvas._cropHandlers) return;
+  const { down, move, up } = cropCanvas._cropHandlers;
+  cropCanvas.removeEventListener('pointerdown', down);
+  cropCanvas.removeEventListener('pointermove', move);
+  window.removeEventListener('pointerup', up);
+  delete cropCanvas._cropHandlers;
+  cropSession = null;
+}
+
+function drawCropEditor() {
+  if (!origImg || !draftCropRect) return;
+  const maxWidth = Math.min(tool.clientWidth - 32, 880);
+  const ratio = origImg.naturalWidth / origImg.naturalHeight;
+  const cssWidth = Math.max(280, maxWidth);
+  const cssHeight = Math.round(cssWidth / ratio);
+  cropCanvas.width = Math.round(cssWidth * window.devicePixelRatio);
+  cropCanvas.height = Math.round(cssHeight * window.devicePixelRatio);
+  cropCanvas.style.width = cssWidth + 'px';
+  cropCanvas.style.height = cssHeight + 'px';
+
+  const ctx = cropCanvas.getContext('2d');
+  const scale = window.devicePixelRatio;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, cssWidth, cssHeight);
+  ctx.drawImage(origImg, 0, 0, cssWidth, cssHeight);
+
+  const sx = cssWidth / origImg.naturalWidth;
+  const sy = cssHeight / origImg.naturalHeight;
+  const rect = {
+    x: draftCropRect.x * sx,
+    y: draftCropRect.y * sy,
+    width: draftCropRect.width * sx,
+    height: draftCropRect.height * sy
+  };
+
+  ctx.fillStyle = 'rgba(10,10,8,0.62)';
+  ctx.beginPath();
+  ctx.rect(0, 0, cssWidth, cssHeight);
+  ctx.rect(rect.x, rect.y, rect.width, rect.height);
+  ctx.fill('evenodd');
+
+  ctx.strokeStyle = '#c8f135';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
+
+  const handles = getCropHandles(rect);
+  ctx.fillStyle = '#c8f135';
+  handles.forEach(handle => {
+    ctx.beginPath();
+    ctx.arc(handle.x, handle.y, 6, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  cropReadout.textContent = `Crop: ${draftCropRect.width} × ${draftCropRect.height} px`;
+}
+
+function getCropPoint(event) {
+  const rect = cropCanvas.getBoundingClientRect();
+  const clientX = event.clientX ?? event.touches?.[0]?.clientX ?? 0;
+  const clientY = event.clientY ?? event.touches?.[0]?.clientY ?? 0;
+  const scaleX = origImg.naturalWidth / rect.width;
+  const scaleY = origImg.naturalHeight / rect.height;
+  return {
+    x: (clientX - rect.left) * scaleX,
+    y: (clientY - rect.top) * scaleY
+  };
+}
+
+function getCropHandles(rect) {
+  return [
+    { name: 'nw', x: rect.x, y: rect.y },
+    { name: 'ne', x: rect.x + rect.width, y: rect.y },
+    { name: 'sw', x: rect.x, y: rect.y + rect.height },
+    { name: 'se', x: rect.x + rect.width, y: rect.y + rect.height }
+  ];
+}
+
+function hitCropHandle(x, y) {
+  const tolerance = 18;
+  const handles = getCropHandles(draftCropRect);
+  for (const handle of handles) {
+    if (Math.abs(handle.x - x) <= tolerance && Math.abs(handle.y - y) <= tolerance) {
+      return handle.name;
+    }
+  }
+  if (
+    x >= draftCropRect.x &&
+    x <= draftCropRect.x + draftCropRect.width &&
+    y >= draftCropRect.y &&
+    y <= draftCropRect.y + draftCropRect.height
+  ) {
+    return 'move';
+  }
+  return null;
+}
+
+function updateDraftCrop(point) {
+  const full = getFullRect();
+  const dx = point.x - cropSession.startPoint.x;
+  const dy = point.y - cropSession.startPoint.y;
+  const next = { ...cropSession.startRect };
+
+  if (cropSession.mode === 'move') {
+    next.x = Math.min(Math.max(0, cropSession.startRect.x + dx), full.width - next.width);
+    next.y = Math.min(Math.max(0, cropSession.startRect.y + dy), full.height - next.height);
+    draftCropRect = normalizeCropRect(next);
+    return;
+  }
+
+  if (cropSession.mode.includes('n')) {
+    next.y = cropSession.startRect.y + dy;
+    next.height = cropSession.startRect.height - dy;
+  }
+  if (cropSession.mode.includes('s')) {
+    next.height = cropSession.startRect.height + dy;
+  }
+  if (cropSession.mode.includes('w')) {
+    next.x = cropSession.startRect.x + dx;
+    next.width = cropSession.startRect.width - dx;
+  }
+  if (cropSession.mode.includes('e')) {
+    next.width = cropSession.startRect.width + dx;
+  }
+
+  if (next.width < MIN_CROP_SIZE) {
+    if (cropSession.mode.includes('w')) {
+      next.x = cropSession.startRect.x + cropSession.startRect.width - MIN_CROP_SIZE;
+    }
+    next.width = MIN_CROP_SIZE;
+  }
+  if (next.height < MIN_CROP_SIZE) {
+    if (cropSession.mode.includes('n')) {
+      next.y = cropSession.startRect.y + cropSession.startRect.height - MIN_CROP_SIZE;
+    }
+    next.height = MIN_CROP_SIZE;
+  }
+
+  if (next.x < 0) {
+    next.width += next.x;
+    next.x = 0;
+  }
+  if (next.y < 0) {
+    next.height += next.y;
+    next.y = 0;
+  }
+  if (next.x + next.width > full.width) next.width = full.width - next.x;
+  if (next.y + next.height > full.height) next.height = full.height - next.y;
+
+  draftCropRect = normalizeCropRect(next);
+}
+
 // ── SLIDER ──
 function setSlider(p) {
   pct = Math.max(1, Math.min(99, p));
@@ -597,8 +920,11 @@ function resetTool() {
   compBlob = null;
   origSize = 0;
   sourceName = 'image';
+  cropRect = null;
+  draftCropRect = null;
   renderToken++;
   revokeCompBlobUrl();
+  closeCropPanel();
   resetStats();
   setDownloadState(false);
   setStatus('Ready. Images are processed locally and never uploaded.', 'neutral');
@@ -608,6 +934,9 @@ function resetTool() {
 
 resetStats();
 updateQualityAvailability();
+window.addEventListener('resize', () => {
+  if (cropPanel.classList.contains('open')) drawCropEditor();
+});
 </script>
 </body>
 </html>

@@ -1,6 +1,7 @@
 # PixelDiet
 
 PixelDiet is a lightweight browser-based image compressor. It runs entirely on the client side, so images stay on the user's device and are never uploaded to a server.
+Live link : https://pixeldietimagecompress.netlify.app/
 
 ## Features
 
